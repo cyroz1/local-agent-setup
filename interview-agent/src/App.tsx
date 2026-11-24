@@ -28,6 +28,7 @@ type SessionState = "prepare" | "live" | "paused";
 type ContextField = "resume" | "jobDescription";
 type CaptureMode = "screen" | "external-call";
 type AudioSpeaker = "interviewer" | "you" | "mixed" | "unknown";
+type ScreenTextLine = { text: string; top: number; bottom: number; left: number };
 
 type UtterancePipeline = {
   preRollChunks: Float32Array[];
@@ -73,13 +74,18 @@ function normalizeForMatch(text: string) {
   return text.toLowerCase().match(/[\p{L}\p{N}']+/gu)?.join(" ") || "";
 }
 
-const QUESTION_START_PATTERN = /^(?:(?:and|so|okay|all right|now|next|well|um|uh)\s+)*(?:(?:can|could|would)\s+you(?:\s+(?:tell me|describe|explain|walk me through|speak to))?|tell me (?:about|how|why|what)|walk me through|give me an example|describe|explain|what(?:'s|\s+is|\s+are|\s+did|\s+do|\s+would)?|why|how|when|where|who|which|could|would|can|do|does|did|is|are|have|has)\b/i;
+const QUESTION_START_PATTERN = /^(?:(?:and|so|okay|all right|now|next|well|um|uh)\s+)*(?:(?:can|could|would)\s+you(?:\s+(?:tell me|describe|explain|walk me through|speak to))?|tell me (?:about|how|why|what)|walk me through|give me an example|describe|explain|what(?:['']?s|\s+is|\s+are|\s+did|\s+do|\s+would)?|why|how|when|where|who|which|could|would|can|do|does|did|is|are|have|has)\b/i;
+const QUESTION_START_SEARCH_PATTERN = new RegExp(`(?:^|\\b)${QUESTION_START_PATTERN.source.slice(1)}`, "i");
+const OCR_MENU_TOKENS = new Set(["file", "edit", "view", "ie", "ile", "le", "fi", "ed", "dit"]);
+const SHORT_FOLLOW_UP_PATTERN = /^(?:why|how so|what next|anything else)\??$/i;
+const OCR_MENU_PREFIX_TOKENS = new Set(["file", "edit", "ie", "ile", "le", "fi", "ed", "dit"]);
 
 function questionLike(text: string) {
   const clean = text.replace(/\s+/g, " ").trim();
   const words = normalizeForMatch(clean).split(" ").filter(Boolean);
   const hasQuestionOpening = QUESTION_START_PATTERN.test(clean);
-  return hasQuestionOpening && (words.length >= 5 || (words.length >= 3 && /\?\s*$/.test(clean)));
+  return SHORT_FOLLOW_UP_PATTERN.test(clean)
+    || (hasQuestionOpening && (words.length >= 5 || (words.length >= 2 && /\?$/.test(clean))));
 }
 
 function extractQuestionCandidate(text: string) {
@@ -88,20 +94,32 @@ function extractQuestionCandidate(text: string) {
 
   const parts = clean.split(/(?<=[?!.])\s+/).map((part) => part.trim()).filter(Boolean);
   const questions = parts.filter(questionLike);
-  if (questions.length) return questions[questions.length - 1];
+  if (questions.length) return questions.join(" ");
   return questionLike(clean) ? clean : "";
 }
 
-function extractScreenQuestion(lines: string[]) {
+function extractScreenQuestion(lines: ScreenTextLine[]) {
   const candidates: string[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const firstLine = lines[index].replace(/\s+/g, " ").trim();
-    if (!QUESTION_START_PATTERN.test(firstLine)) continue;
+    const firstLine = lines[index].text.replace(/\s+/g, " ").trim();
+    const questionStart = firstLine.match(QUESTION_START_SEARCH_PATTERN);
+    if (!questionStart || questionStart.index === undefined) continue;
 
-    let candidate = firstLine;
+    let candidate = firstLine.slice(questionStart.index).trim();
+    let previousLine = lines[index];
     for (let next = index + 1; next < Math.min(lines.length, index + 4); next += 1) {
-      if (/[?!.]\s*$/.test(candidate) || QUESTION_START_PATTERN.test(lines[next].trim())) break;
-      candidate = `${candidate} ${lines[next].replace(/\s+/g, " ").trim()}`.trim();
+      const nextLine = lines[next];
+      const previousHeight = Math.max(1, previousLine.bottom - previousLine.top);
+      const verticalGap = nextLine.top - previousLine.bottom;
+      const sameTextColumn = Math.abs(nextLine.left - previousLine.left) <= Math.max(28, previousHeight * 2.5);
+      if (
+        /[?!.]\s*$/.test(candidate)
+        || QUESTION_START_PATTERN.test(nextLine.text.trim())
+        || verticalGap > Math.max(14, previousHeight * 1.5)
+        || !sameTextColumn
+      ) break;
+      candidate = `${candidate} ${nextLine.text.replace(/\s+/g, " ").trim()}`.trim();
+      previousLine = nextLine;
     }
     const question = extractQuestionCandidate(candidate);
     if (question) candidates.push(question);
@@ -119,6 +137,27 @@ function similarSignature(left: string, right: string) {
   return union > 0 && shared / union >= 0.86;
 }
 
+function isQuestionRefinement(candidate: string, current: string) {
+  const candidateWords = normalizeForMatch(candidate).split(" ").filter(Boolean);
+  const currentWords = normalizeForMatch(current).split(" ").filter(Boolean);
+  if (candidateWords.length < 2 || currentWords.length < 2) return false;
+
+  if (
+    candidateWords.length > currentWords.length
+    && candidateWords.length <= currentWords.length + 8
+    && currentWords.every((word, index) => candidateWords[index] === word)
+  ) return true;
+
+  if (candidateWords.length !== currentWords.length) return false;
+  if (candidateWords.slice(0, -1).join(" ") !== currentWords.slice(0, -1).join(" ")) return false;
+
+  const candidateLastWord = candidateWords[candidateWords.length - 1];
+  const currentLastWord = currentWords[currentWords.length - 1];
+  return currentLastWord.length >= 3
+    && candidateLastWord.length > currentLastWord.length
+    && candidateLastWord.startsWith(currentLastWord);
+}
+
 function looksLikeQuestionEcho(text: string) {
   return /^(?:tell me about|describe|walk me through|can you tell me|what is your|what did you|what would you|how did you|how would you|why did you|why do you|give me an example)\b/i.test(text.trim());
 }
@@ -129,20 +168,20 @@ function conservativeAnswer(question: string, resume: string) {
   const asksPersonalMotivation = /\b(?:what led you to|what inspired you to|what motivated you to|why did you choose|why did you decide|what made you choose|what drew you to|why are you interested in|why do you want to|what is your reason for)\b/i.test(normalizedQuestion);
   const resumeStatesMotivation = /\b(?:i chose .{0,50} because|i decided .{0,50} because|i was inspired|i was motivated|my motivation|my passion|my interest in|what led me to|because i wanted to)\b/i.test(normalizedResume);
   if (asksPersonalMotivation && !resumeStatesMotivation) {
-    return "The resume doesn’t record my specific personal reason for that choice. I’d add my genuine reason here, then connect it to the relevant experience and projects in my background.";
+    return "The resume doesn't record my specific personal reason for that choice. I'd add my genuine reason here, then connect it to the relevant experience and projects in my background.";
   }
 
   const asksForSpecificCustomerStory = /\b(?:difficult|challenging|tough|complex)\b.{0,80}\b(?:customer|support|issue|incident|situation|problem)\b/i.test(normalizedQuestion);
   const resumeContainsSpecificStory = /\b(?:one time|for example|a customer (?:called|came|had|needed)|i (?:helped|handled|worked with) a customer|as a result|the result was)\b/i.test(normalizedResume);
   if (asksForSpecificCustomerStory && !resumeContainsSpecificStory) {
-    return "The resume doesn’t include a detailed customer incident, so I don’t want to invent one. Add a real example here with the customer’s issue, the steps you took, and the outcome.";
+    return "The resume doesn't include a detailed customer incident, so I don't want to invent one. Add a real example here with the customer's issue, the steps you took, and the outcome.";
   }
 
   const asksBootTroubleshooting = /\bhow (?:do|would|can) you\b/i.test(normalizedQuestion)
     && /\b(?:diagnos|troubleshoot)\w*\b/i.test(normalizedQuestion)
     && /\b(?:boot|start)\w*\b/i.test(normalizedQuestion);
   if (asksBootTroubleshooting) {
-    return "I’d first confirm power, cables, and any POST or error indicators, then check whether BIOS/UEFI detects the memory and storage and verify the boot order. If the hardware is detected, I’d use recovery tools and logs to isolate the bootloader or operating system; if not, I’d test the affected hardware.";
+    return "I'd first confirm power, cables, and any POST or error indicators, then check whether BIOS/UEFI detects the memory and storage and verify the boot order. If the hardware is detected, I'd use recovery tools and logs to isolate the bootloader or operating system; if not, I'd test the affected hardware.";
   }
   return "";
 }
@@ -279,7 +318,7 @@ function StatusDot({ ready }: { ready: boolean }) {
 }
 
 function App() {
-  const clickThroughShortcut = navigator.platform.startsWith("Mac") ? "⌘⌥⇧O" : "Ctrl+Alt+Shift+O";
+  const clickThroughShortcut = navigator.platform.startsWith("Mac") ? "???O" : "Ctrl+Alt+Shift+O";
   const savedContext = useRef(loadSavedContext()).current;
   const [resume, setResume] = useState<string>(savedContext.resume);
   const [jobDescription, setJobDescription] = useState<string>(savedContext.jobDescription);
@@ -297,7 +336,7 @@ function App() {
   const [answer, setAnswer] = useState("");
   const answerRef = useRef("");
   const [answerBusy, setAnswerBusy] = useState(false);
-  const answerBusyRef = useRef(false);
+  const activeAnswerRequestRef = useRef<number | null>(null);
   const pendingAnswerRef = useRef<PendingAnswer | null>(null);
   const [sourceBusy, setSourceBusy] = useState(false);
   const [sourceError, setSourceError] = useState("");
@@ -330,6 +369,7 @@ function App() {
   const lastAudioQuestionAtRef = useRef(0);
   const answerRequestIdRef = useRef(0);
   const activeQuestionRef = useRef("");
+  const answerQuestionRef = useRef("");
   const screenTextRef = useRef("");
   const resumeRef = useRef(resume);
   const jobRef = useRef(jobDescription);
@@ -423,25 +463,27 @@ function App() {
     if (!question) return;
 
     const request = { question, requestId: ++answerRequestIdRef.current };
-    if (answerBusyRef.current) {
+    if (activeAnswerRequestRef.current !== null) {
       pendingAnswerRef.current = request;
+      void window.interviewAgent.cancelAnswer(activeAnswerRequestRef.current).catch(() => {});
       return;
     }
 
-    answerBusyRef.current = true;
     setAnswerBusy(true);
     setSessionNotice("");
     void (async () => {
       let current: PendingAnswer | null = request;
       while (current) {
+        const { question, requestId } = current;
+        activeAnswerRequestRef.current = requestId;
         try {
-          const verifiedContextFallback = conservativeAnswer(current.question, resumeRef.current);
+          const verifiedContextFallback = conservativeAnswer(question, resumeRef.current);
           let suggestion = verifiedContextFallback;
           if (!suggestion) {
-            const unsubscribe = window.interviewAgent.onAnswerChunk(({ requestId, text }) => {
+            const unsubscribe = window.interviewAgent.onAnswerChunk(({ requestId: chunkRequestId, text }) => {
               if (
-                requestId === current.requestId
-                && current.requestId === answerRequestIdRef.current
+                chunkRequestId === requestId
+                && requestId === answerRequestIdRef.current
                 && text
               ) {
                 answerRef.current = text;
@@ -452,14 +494,14 @@ function App() {
               suggestion = await window.interviewAgent.suggestAnswer({
                 resume: resumeRef.current,
                 jobDescription: jobRef.current,
-                question: current.question,
-                requestId: current.requestId,
+                question,
+                requestId,
               });
             } finally {
               unsubscribe();
             }
           }
-          if (current.requestId === answerRequestIdRef.current) {
+          if (requestId === answerRequestIdRef.current) {
             const nextAnswer = looksLikeQuestionEcho(suggestion)
               ? "I couldn't find a grounded answer in the resume context. Add a verified detail and refresh."
               : suggestion || "I could not form a clear answer from the available context yet.";
@@ -467,7 +509,7 @@ function App() {
             setAnswer(nextAnswer);
           }
         } catch (error) {
-          if (current.requestId === answerRequestIdRef.current) {
+          if (requestId === answerRequestIdRef.current) {
             setSessionNotice(error instanceof Error ? error.message : "The local answer service is unavailable.");
           }
         }
@@ -475,34 +517,42 @@ function App() {
         current = pendingAnswerRef.current;
         pendingAnswerRef.current = null;
       }
-      answerBusyRef.current = false;
+      activeAnswerRequestRef.current = null;
       setAnswerBusy(false);
     })();
   }, []);
 
-  const considerQuestion = useCallback((text: string, source: QuestionSource) => {
+  const considerQuestion = useCallback((text: string | ScreenTextLine[], source: QuestionSource) => {
     const question = source === "screen"
-      ? extractScreenQuestion(text.split(/\r?\n/))
-      : extractQuestionCandidate(text);
+      ? extractScreenQuestion(Array.isArray(text)
+        ? text
+        : text.split(/\r?\n/).map((line) => ({ text: line, top: 0, bottom: 1, left: 0 })))
+      : extractQuestionCandidate(Array.isArray(text) ? text.map((line) => line.text).join("\n") : text);
     if (!question) return;
 
     const now = Date.now();
-    if (source === "screen" && now - lastAudioQuestionAtRef.current < SCREEN_QUESTION_AUDIO_PRIORITY_MS) return;
+    const refinesCurrentQuestion = source === "screen" && isQuestionRefinement(question, activeQuestionRef.current);
+    if (source === "screen" && now - lastAudioQuestionAtRef.current < SCREEN_QUESTION_AUDIO_PRIORITY_MS && !refinesCurrentQuestion) return;
     const signature = normalizeForMatch(question).slice(-420);
     if (!signature) return;
     if (
-      now - lastQuestionAtRef.current < DUPLICATE_QUESTION_WINDOW_MS
+      !refinesCurrentQuestion
+      && now - lastQuestionAtRef.current < DUPLICATE_QUESTION_WINDOW_MS
       && (signature === lastQuestionRef.current || similarSignature(signature, lastQuestionRef.current))
     ) return;
 
     lastQuestionRef.current = signature;
     lastQuestionAtRef.current = now;
     if (source === "audio") lastAudioQuestionAtRef.current = now;
+    const previousQuestion = activeQuestionRef.current;
     activeQuestionRef.current = question;
     setActiveQuestion(question);
     answerRef.current = "";
     setAnswer("");
-    void requestAnswer(question);
+    answerQuestionRef.current = SHORT_FOLLOW_UP_PATTERN.test(question) && previousQuestion
+      ? `Follow-up: ${question}\nPrevious interview question: ${previousQuestion}`
+      : question;
+    void requestAnswer(answerQuestionRef.current);
   }, [requestAnswer]);
 
   const appendHeard = useCallback((text: string, language: string | undefined, speaker: AudioSpeaker) => {
@@ -548,7 +598,7 @@ function App() {
       gzip: true,
       cacheMethod: "readOnly",
       logger: (message) => {
-        if (message.status === "recognizing text") setOcrProgress(`Reading screen · ${Math.round((message.progress || 0) * 100)}%`);
+        if (message.status === "recognizing text") setOcrProgress(`Reading screen � ${Math.round((message.progress || 0) * 100)}%`);
       },
     });
     await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
@@ -568,36 +618,73 @@ function App() {
       const context = canvas.getContext("2d", { alpha: false });
       if (!context) return;
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const { data } = await worker.recognize(canvas);
+      const { data } = await worker.recognize(canvas, {}, { text: true, blocks: true });
+      const minWordHeight = Math.max(6, Math.round(Math.max(canvas.width, canvas.height) * 0.004));
+      const recognizedLines = (data.blocks || [])
+        .flatMap((block) => block.paragraphs.flatMap((paragraph) => paragraph.lines))
+        .map((line) => {
+          const words = line.words
+            .filter((word) => word.confidence >= 45 && word.bbox.y1 - word.bbox.y0 >= minWordHeight)
+            .map((word) => word.text.trim())
+            .filter(Boolean);
+          return {
+            text: words.join(" "),
+            top: line.bbox.y0,
+            bottom: line.bbox.y1,
+            left: line.bbox.x0,
+          };
+        })
+        .filter((line) => line.text)
+        .sort((left, right) => left.top - right.top || left.left - right.left);
       const answerWords = answerRef.current.toLowerCase().match(/[\p{L}\p{N}']+/gu) || [];
       const answerPhrases: string[] = [];
       for (let index = 0; index + 4 <= answerWords.length; index += 2) {
         answerPhrases.push(answerWords.slice(index, index + 4).join(" "));
       }
-      const questionWords = activeQuestionRef.current.toLowerCase().match(/[\p{L}\p{N}']+/gu) || [];
-      const questionPhrases: string[] = [];
-      for (let index = 0; index + 4 <= questionWords.length; index += 2) {
-        questionPhrases.push(questionWords.slice(index, index + 4).join(" "));
-      }
-      const visibleLines = data.text
-        .split(/\r?\n/)
-        .filter((line) => {
-          const normalized = line.toLowerCase().replace(/[^\p{L}\p{N}']+/gu, " ").trim();
+      const activeQuestion = normalizeForMatch(activeQuestionRef.current);
+      const visibleLines = recognizedLines
+        .filter(({ text: line, top, left }) => {
+          const normalized = normalizeForMatch(line);
+          const menuTokens = normalized.split(/\s+/).filter(Boolean);
+          const startsQuestion = QUESTION_START_SEARCH_PATTERN.test(line.trim());
           const isAnswer = answerPhrases.some((phrase) => normalized.includes(phrase));
-          const isActiveQuestion = questionPhrases.some((phrase) => normalized.includes(phrase));
+          const isOverlayQuestion = Boolean(activeQuestion)
+            && normalized === activeQuestion
+            && left > canvas.width * 0.76;
+          const isMenuChrome = menuTokens.length >= 2
+            && menuTokens.length <= 10
+            && menuTokens.includes("view")
+            && menuTokens.some((token) => OCR_MENU_PREFIX_TOKENS.has(token))
+            && menuTokens.every((token) => OCR_MENU_TOKENS.has(token) || token.length <= 2);
+          const isEditorStatusChrome = /\bln\s*\d+\b|\bcol(?:umn)?\s*\d+\b|\b\d+\s+characters?\b|\bplain text\b|\bwindows\b.{0,12}\bcrlf\b|\butf-?8\b|\b100\s*%/i.test(line);
+          const isTopToolbarNoise = top < canvas.height * 0.1
+            && menuTokens.length >= 4
+            && menuTokens.filter((token) => token.length >= 4).length < 2
+            && !startsQuestion
+            && !/[?!]/.test(line);
+          const isLowQualityChrome = menuTokens.length >= 5
+            && menuTokens.filter((token) => token.length >= 4).length < 2
+            && !startsQuestion
+            && !/[?!]/.test(line);
+          const isSymbolNoise = menuTokens.length >= 2
+            && menuTokens.length <= 4
+            && menuTokens.every((token) => token.length <= 1)
+            && !startsQuestion
+            && !/[?!]/.test(line);
           const isOverlayChrome = /interview copilot|suggested answer|audio listening|screen captured|screen text ready|reading screen|use as a guide|pause session|click-through|visible in screen capture|opacity|live transcription|shaping a concise answer|grounded suggestion|listening for the next question|refresh answer|your context|current question|\blive\b|\bpaused\b/i.test(line);
-          return !isAnswer && !isActiveQuestion && !isOverlayChrome;
+          return !isAnswer && !isOverlayQuestion && !isMenuChrome && !isEditorStatusChrome && !isTopToolbarNoise && !isLowQualityChrome && !isSymbolNoise && !isOverlayChrome;
         });
       const text = visibleLines
+        .map((line) => line.text)
         .join(" ")
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 2400);
-      if (text && normalizeForMatch(text) !== normalizeForMatch(screenTextRef.current)) {
+      if (normalizeForMatch(text) !== normalizeForMatch(screenTextRef.current)) {
         screenTextRef.current = text;
         setScreenText(text);
-        considerQuestion(visibleLines.join("\n"), "screen");
       }
+      if (text) considerQuestion(visibleLines, "screen");
       setOcrProgress("Screen text ready");
     } catch {
       setOcrProgress("Screen text unavailable");
@@ -653,7 +740,7 @@ function App() {
     setMicrophoneAvailable(Boolean(microphoneTrack));
     setAudioAvailable(hasAudio);
     if (!systemTrack && mode === "screen") {
-      setSessionNotice("System audio was not available for the selected screen. Microphone and screen text remain active.");
+      setSessionNotice("System audio is unavailable. Use screen text or enter the question manually.");
     }
     if (!microphoneTrack && mode === "screen" && systemTrack) {
       setSessionNotice("Microphone permission was unavailable; listening to system audio only.");
@@ -854,11 +941,15 @@ function App() {
     await stopCapture();
     answerRequestIdRef.current += 1;
     pendingAnswerRef.current = null;
+    if (activeAnswerRequestRef.current !== null) {
+      void window.interviewAgent.cancelAnswer(activeAnswerRequestRef.current).catch(() => {});
+    }
     setSessionState("prepare");
     setScreenText("");
     screenTextRef.current = "";
     setActiveQuestion("");
     activeQuestionRef.current = "";
+    answerQuestionRef.current = "";
     setYourSpeech("");
     setUnidentifiedSpeech("");
     setAnswer("");
@@ -883,7 +974,7 @@ function App() {
 
   const handleFile = useCallback(async (field: ContextField, file?: File) => {
     if (!file) return;
-    setSaveNotice(`Reading ${file.name}…`);
+    setSaveNotice(`Reading ${file.name}.`);
     try {
       const text = await extractDocumentText(file);
       if (field === "resume") setResume((previous) => previous ? `${previous}\n\n${text}` : text);
@@ -933,7 +1024,7 @@ function App() {
               onClick={() => void window.interviewAgent.setClickThrough(!clickThrough).then(setClickThrough)}
               aria-label={clickThrough ? "Turn click-through off" : "Turn click-through on"}
               aria-pressed={clickThrough}
-              title={clickThrough ? `Click-through on · ${clickThroughShortcut} to restore pointer input` : `Click-through · ${clickThroughShortcut} toggles it`}
+              title={clickThrough ? `Click-through on � ${clickThroughShortcut} to restore pointer input` : `Click-through � ${clickThroughShortcut} toggles it`}
             ><MousePointer2 size={14} /></button>
             <button className="window-icon light" onClick={() => void window.interviewAgent.minimize()} aria-label="Minimize"><Minus size={15} /></button>
             <button className="window-icon light" onClick={() => void window.interviewAgent.close()} aria-label="Close"><X size={16} /></button>
@@ -956,15 +1047,35 @@ function App() {
           </div>
 
           <section className="overlay-section heard-section">
-            <div className="section-heading"><span>{captureMode === "external-call" ? "Interviewer · Current question" : "Current question"}</span><span className="subtle-heading">{audioLanguage || (sessionState === "live" ? "Listening" : "Session paused")}</span></div>
+            <div className="section-heading"><span>{captureMode === "external-call" ? "Interviewer � Current question" : "Current question"}</span><span className="subtle-heading">{audioLanguage || (sessionState === "live" ? "Listening" : "Session paused")}</span></div>
             <p className={`transcript-text ${activeQuestion ? "" : "empty-copy"}`}>
-              {activeQuestion || (sessionState === "live" ? "Listening for a complete question…" : "Resume when you're ready to continue.")}
+              {activeQuestion || (sessionState === "live" ? "Listening for a complete question." : "Resume when you're ready to continue.")}
             </p>
+            <details className="manual-question">
+              <summary>Enter question</summary>
+              <form onSubmit={(event) => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                const question = String(new FormData(form).get("question") || "").trim();
+                if (!question) return;
+                activeQuestionRef.current = question;
+                answerQuestionRef.current = question;
+                lastAudioQuestionAtRef.current = Date.now();
+                setActiveQuestion(question);
+                answerRef.current = "";
+                setAnswer("");
+                void requestAnswer(question);
+                form.reset();
+              }}>
+                <textarea name="question" aria-label="Interview question" rows={2} maxLength={1000} required />
+                <button className="button button-quiet-dark" type="submit">Draft answer</button>
+              </form>
+            </details>
           </section>
 
           {captureMode === "external-call" && (
             <section className="overlay-section you-section">
-              <div className="section-heading"><span>You · Microphone</span><span className="subtle-heading">{microphoneAvailable ? "Voice matched" : "Not connected"}</span></div>
+              <div className="section-heading"><span>You � Microphone</span><span className="subtle-heading">{microphoneAvailable ? "Voice matched" : "Not connected"}</span></div>
               <p className={`transcript-text ${yourSpeech ? "" : "empty-copy"}`}>
                 {yourSpeech || "Your microphone speech will appear here after voice matching."}
               </p>
@@ -980,10 +1091,10 @@ function App() {
 
           <section className="overlay-section answer-section">
             <div className="section-heading"><span>Suggested answer</span>{answerBusy && <LoaderCircle className="spin" size={15} />}</div>
-            {answerBusy ? (
-              <div className="answer-loading"><span className="answer-loader" /> Shaping a concise answer from your context…</div>
-            ) : answer ? (
+            {answer ? (
               <p className="answer-text">{answer}</p>
+            ) : answerBusy ? (
+              <div className="answer-loading"><span className="answer-loader" /> Shaping a concise answer from your context.</div>
             ) : (
               <div className="answer-empty"><Sparkles size={16} /><span>A grounded suggestion will appear when a question is heard.</span></div>
             )}
@@ -991,7 +1102,7 @@ function App() {
           </section>
 
           {(sessionNotice || ocrProgress) && <p className="overlay-notice">{sessionNotice || ocrProgress}</p>}
-          {clickThrough && <p className="overlay-notice">Click-through is temporary (20s) · press {clickThroughShortcut} to restore pointer input.</p>}
+          {clickThrough && <p className="overlay-notice">Click-through is temporary (20s) � press {clickThroughShortcut} to restore pointer input.</p>}
 
           {showContext && (
             <section className="context-peek">
@@ -1004,7 +1115,7 @@ function App() {
           <div className="overlay-actions">
             {sessionState === "live" ? (
               <>
-                <button className="button button-primary overlay-primary" onClick={() => void requestAnswer(activeQuestionRef.current)} disabled={answerBusy || !activeQuestion}>
+                <button className="button button-primary overlay-primary" onClick={() => void requestAnswer(answerQuestionRef.current)} disabled={answerBusy || !activeQuestion}>
                   {answerBusy ? <LoaderCircle className="spin" size={16} /> : <Sparkles size={15} />} Refresh answer
                 </button>
                 <button className="button button-quiet-dark" onClick={() => void pauseSession()}><Pause size={15} /> Pause</button>
@@ -1068,7 +1179,7 @@ function App() {
                 <FolderOpen size={15} /><span>Add file</span>
               </label>
             </div>
-            <span className="field-hint">{jobDescription ? `${jobDescription.length.toLocaleString()} characters` : "Optional · TXT, MD, PDF, DOCX"}</span>
+            <span className="field-hint">{jobDescription ? `${jobDescription.length.toLocaleString()} characters` : "Optional � TXT, MD, PDF, DOCX"}</span>
           </label>
         </div>
 
@@ -1090,7 +1201,7 @@ function App() {
               <span className="field-label">{captureMode === "external-call" ? "Microphone and speaker matching" : "Screen and audio"}</span>
               <p>{captureMode === "external-call"
                 ? "Both voices are captured from the same microphone. Record your voice sample below; local speaker matching labels your voice You and the other speaking voice Interviewer. No screen or call-audio source is needed. Overlapping speech can be uncertain."
-                : "Choose a window or display. Its audio is separated from your microphone, and screen text is read locally. The overlay remains visible in screen capture."}</p>
+                : "Choose the interview app window for cleaner text. Full-screen capture can include OBS previews and tiny desktop text. Screen text is read locally; the overlay remains visible in screen capture."}</p>
             </div>
             {captureMode === "screen" && (
               <button className="button button-outline button-small" onClick={() => void refreshSources()} disabled={sourceBusy}>
@@ -1110,7 +1221,7 @@ function App() {
               <div className="voice-enrollment-actions">
                 <button className="button button-outline button-small" onClick={() => void enrollVoice()} disabled={voiceEnrollmentBusy || !services.speakerRecognition}>
                   {voiceEnrollmentBusy ? <LoaderCircle className="spin" size={14} /> : <Mic size={14} />}
-                  {voiceEnrollmentBusy ? "Recording…" : services.voiceProfile ? "Re-record" : "Record voice"}
+                  {voiceEnrollmentBusy ? "Recording." : services.voiceProfile ? "Re-record" : "Record voice"}
                 </button>
                 {services.voiceProfile && <button className="button button-outline button-small voice-clear" onClick={() => void clearVoiceProfile()} disabled={voiceEnrollmentBusy} title="Clear saved voice signature"><Trash2 size={13} /></button>}
               </div>

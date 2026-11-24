@@ -19,6 +19,18 @@
 html, body, #root { width: 100%; height: 100%; margin: 0; }
 body { overflow: hidden; background: transparent; }
 button, textarea { font: inherit; }
+.manual-question { margin-top: 8px; }
+.manual-question summary { cursor: pointer; }
+.manual-question form { display: grid; gap: 8px; margin-top: 8px; }
+.manual-question textarea {
+  width: 100%;
+  padding: 8px;
+  resize: vertical;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+}
 button { color: inherit; }
 
 .window-frame {

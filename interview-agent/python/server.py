@@ -24,6 +24,7 @@ SPEAKER_PROFILE_PATH = Path(
     )
 )
 SPEAKER_MATCH_THRESHOLD = 0.6
+SPEAKER_NONMATCH_THRESHOLD = 0.5
 
 print(f"Loading local Whisper model {MODEL_NAME}...", flush=True)
 model = WhisperModel(
@@ -97,14 +98,21 @@ def embed_speaker(samples: np.ndarray) -> np.ndarray:
 
 
 def identify_speaker(samples: np.ndarray) -> tuple[str, float | None]:
-    if speaker_profile is None or len(samples) < 16_000:
+    profile = speaker_profile
+    if profile is None or len(samples) < 16_000:
         return "unknown", None
-    embedding = embed_speaker(samples)
-    similarity = float(np.dot(speaker_profile, embedding))
+    try:
+        embedding = embed_speaker(samples)
+    except ValueError:
+        return "unknown", None
+    similarity = float(np.dot(profile, embedding))
     # This mode is intended for a two-person interview: the enrolled voice is
     # the candidate, and the other clear speaking voice is the interviewer.
-    label = "you" if similarity >= SPEAKER_MATCH_THRESHOLD else "interviewer"
-    return label, similarity
+    if similarity >= SPEAKER_MATCH_THRESHOLD:
+        return "you", similarity
+    if similarity <= SPEAKER_NONMATCH_THRESHOLD:
+        return "interviewer", similarity
+    return "unknown", similarity
 
 
 class Handler(BaseHTTPRequestHandler):

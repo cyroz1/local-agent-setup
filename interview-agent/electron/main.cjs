@@ -9,6 +9,8 @@ let mainWindow;
 let selectedSourceId = null;
 let clickThroughEnabled = false;
 let clickThroughTimeout = null;
+let answerController;
+let activeAnswerRequestId;
 const CLICK_THROUGH_TIMEOUT_MS = 20000;
 
 function setClickThrough(enabled) {
@@ -224,15 +226,22 @@ app.whenReady().then(() => {
     return response.json();
   });
 
+  ipcMain.handle("answers:cancel", (_event, requestId) => {
+    if (requestId === activeAnswerRequestId) answerController?.abort();
+  });
+
   ipcMain.handle("answers:suggest", async (event, payload) => {
     const { resume, jobDescription, question, requestId } = payload || {};
     const currentQuestion = String(question || "").trim();
     if (!currentQuestion) return "";
+    answerController?.abort();
+    answerController = new AbortController();
+    activeAnswerRequestId = requestId;
     const headers = modelHeaders();
     const response = await fetch(`${LLM_URL}/v1/chat/completions`, {
       method: "POST",
       headers,
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.any([answerController.signal, AbortSignal.timeout(120000)]),
       body: JSON.stringify({
         model: "k2-horizon-7b",
         temperature: 0.2,
@@ -294,6 +303,7 @@ app.whenReady().then(() => {
 });
 
 app.on("will-quit", () => {
+  answerController?.abort();
   if (clickThroughTimeout) clearTimeout(clickThroughTimeout);
   globalShortcut.unregisterAll();
 });

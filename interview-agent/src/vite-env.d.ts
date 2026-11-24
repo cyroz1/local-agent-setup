@@ -30,6 +30,7 @@ interface Window {
       question: string;
       requestId?: number;
     }): Promise<string>;
+    cancelAnswer(requestId: number): Promise<void>;
     onAnswerChunk(callback: (payload: { requestId?: number; text: string }) => void): () => void;
   };
 }
