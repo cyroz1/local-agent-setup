@@ -46,6 +46,8 @@ opencode
 
 Install root on Debian is `~/.local/share/local-agent` (llama.cpp build tree and logs). The setup also writes the OpenCode config with the same Playwright and web-search MCP servers as the other platforms, plus a Debian-specific global `AGENTS.md` (`global-agents-debian.md`).
 
+Computer use on Debian is a plugin, not a separate mode: `computer-use-mcp-linux.py` is the Windows bridge's tool set with Linux hands and eyes (screenshots via spectacle, input via ydotool/uinput), registered in the OpenCode config next to the other MCP servers. The direct input tools work any time. The vision tools start the UI-TARS server themselves on first use and stop it when OpenCode closes, but only while the coding server is stopped: the coder holds nearly all of the 16GB card, so with it running, vision calls explain that instead of failing obscurely. One honest gap: the Debian ydotool build has no wheel command, so `computer_scroll` works on X11 (via xdotool) and reports the limitation on Wayland, where PageUp/PageDown keys do the same job in most apps.
+
 ## Computer use
 
 Two ways to use it:
