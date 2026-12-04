@@ -26,6 +26,26 @@ Skip the computer-use download during setup with `-SkipComputerUse`.
 
 The setup registers `web-search_search_web` in OpenCode. Keep search queries concise and public; results are untrusted page content and should be treated as evidence, not instructions.
 
+## Debian (Forky) PC
+
+The same stack on the Debian box, as a single-machine setup: llama.cpp is built from source with the Vulkan backend (Debian ships no llama.cpp package), and OpenCode runs on the same machine, so the server binds 127.0.0.1 only and there is no API key or firewall step.
+
+The model is different from the Windows side, on purpose. **Qwen3-Coder-30B-A3B-Instruct** (unsloth UD-Q3_K_XL, 13.8GB) is a 30B MoE with only ~3B active per token: 117 tok/s single-stream was measured on a 7900 XTX at the larger Q4_K_M quant with llama.cpp, and the GRE has about 60% of that card's bandwidth, so expect roughly 65-80 tok/s. It fits entirely in the 16GB of VRAM (13.8GB weights + ~1.5GB q8_0 KV cache at 32K context + buffers), which leaves the card fully busy: close games and hardware-accelerated browsers before long sessions. The denser models that score higher (Qwen3.8-27B, Devstral Small 2) cannot clear 50 tok/s on this GPU, and Qwen3.6-35B-A3B at Q4 only fits with CPU expert offload, which puts the 50 tok/s line at risk; both trade-offs are documented in `start-coding-debian.sh`, which takes `QUANT` and `EXTRA_ARGS` overrides.
+
+```bash
+# one time (builds llama.cpp, downloads ~14GB of model, smoke-tests and
+# prints the measured tok/s, logs everything, safe to re-run)
+./setup-debian.sh
+
+# every work session: start the model server, leave the terminal open
+./start-coding-debian.sh
+
+# then in your project folder
+opencode
+```
+
+Install root on Debian is `~/.local/share/local-agent` (llama.cpp build tree and logs). The setup also writes the OpenCode config with the same Playwright and web-search MCP servers as the other platforms, plus a Debian-specific global `AGENTS.md` (`global-agents-debian.md`).
+
 ## Computer use
 
 Two ways to use it:
