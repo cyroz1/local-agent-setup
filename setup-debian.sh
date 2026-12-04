@@ -12,10 +12,8 @@
 #   5. Prefetches the coding model and smoke-tests it, printing the
 #      measured generation speed from the server's own timings.
 #   6. Writes ~/.config/opencode/opencode.json pointing at the local
-#      server, installs the web-search MCP, the computer-use MCP (a plugin:
-#      same tools as the Windows bridge, Linux hands and eyes, and it
-#      starts the UI-TARS vision server itself when the card is free),
-#      and the Debian global AGENTS.md, and warms up the Playwright MCP.
+#      server, installs the web-search MCP and the Debian global
+#      AGENTS.md, and warms up the Playwright MCP.
 #
 # The model: Qwen3-Coder-30B-A3B-Instruct (unsloth UD-Q3_K_XL, 13.8GB).
 # It is a 30B MoE with only ~3B active per token, which is what makes it
@@ -127,11 +125,6 @@ apt_install python3
 apt_install glslc optional
 apt_install glslang-tools optional
 apt_install vulkan-tools optional
-# Computer-use plugin pieces (guarded: the coding setup works without
-# them, the computer_* tools just report what is missing).
-apt_install spectacle optional
-apt_install ydotool optional
-apt_install python3-pil optional
 if command -v vulkaninfo >/dev/null 2>&1; then
   VK_GPU="$(vulkaninfo --summary 2>/dev/null | grep -i 'deviceName' | head -n 1 | sed 's/^ *//' || true)"
   note "Vulkan device: ${VK_GPU:-not reported}"
@@ -250,15 +243,6 @@ else
     -o "$WEB_SEARCH_PATH" || die "Could not install the web-search MCP bridge."
 fi
 chmod 644 "$WEB_SEARCH_PATH"
-COMPUTER_USE_PATH="$WEB_SEARCH_DIR/computer-use-mcp.py"
-if [ -f "$SCRIPT_DIR/computer-use-mcp-linux.py" ]; then
-  cp "$SCRIPT_DIR/computer-use-mcp-linux.py" "$COMPUTER_USE_PATH"
-else
-  curl -fL -H 'User-Agent: local-agent-setup' \
-    'https://raw.githubusercontent.com/cyroz1/local-agent-setup/main/computer-use-mcp-linux.py' \
-    -o "$COMPUTER_USE_PATH" || die "Could not install the computer-use MCP bridge."
-fi
-chmod 644 "$COMPUTER_USE_PATH"
 cat > "$CONFIG_PATH" <<JSON
 {
   "\$schema": "https://opencode.ai/config.json",
@@ -291,11 +275,6 @@ cat > "$CONFIG_PATH" <<JSON
     "web-search": {
       "type": "local",
       "command": ["python3", "$WEB_SEARCH_PATH"],
-      "enabled": true
-    },
-    "computer-use": {
-      "type": "local",
-      "command": ["python3", "$COMPUTER_USE_PATH"],
       "enabled": true
     }
   }
@@ -337,9 +316,4 @@ printf 'Start the model server any time with:\n'
 printf '  ./start-coding-debian.sh    (leave the terminal open, Ctrl+C stops it)\n'
 printf 'Then in your project folder:\n'
 printf '  opencode\n'
-printf 'Computer use is registered as a plugin (the computer_* tools): the\n'
-printf 'direct input tools work any time; the vision tools start the UI-TARS\n'
-printf 'server themselves, but only while the coding server is stopped, since\n'
-printf 'the coder holds the card. If input calls report a ydotoold error, run\n'
-printf 'once: sudo usermod -aG input $USER, then log back in.\n'
 printf '\nFull log: %s\n' "$LOG_FILE"
