@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Local agentic coding stack for a 16GB AMD card (RX 7900 GRE class):
-  llama.cpp (Vulkan) + K2 Horizon 7B (dense) + OpenCode + web-search,
+  llama.cpp (Vulkan) + Qwen3-Coder-30B-A3B + OpenCode + web-search,
   browser-use MCP servers, and optional UI-TARS computer use.
 
 .DESCRIPTION
@@ -13,7 +13,7 @@
     1. Installs Git and Node.js LTS via winget (skips whatever is already present).
     2. Downloads the latest llama.cpp Windows Vulkan build from GitHub and puts
        it in $InstallRoot\llama.cpp (added to your user PATH).
-    3. Prefetches the coding model (first run of the server downloads ~6GB from
+    3. Prefetches the coding model (first run of the server downloads ~14GB from
        Hugging Face) and smoke-tests the server on http://127.0.0.1:8080.
     4. Installs OpenCode (npm) and writes a global opencode.json that points it
        at the local server and registers the Playwright browser MCP, local
@@ -31,15 +31,13 @@
        Desktop installer for standalone use. The installer exe is downloaded
        only, not auto-run.
 
-  The model is K2 Horizon 7B (dense, from MBZUAI's Institute of Foundation
-  Models, September 2026). At Q5_K_M it is ~6.6GB, so it loads entirely
-  into the 7900 GRE's 16GB of VRAM with room for a 64K context, a q8_0
-  KV cache, and n-gram speculative decoding. No CPU
-  offloading, no MoE tricks. It is a 7B, so it will not out-think the
-  24B it ultimately replaces on hard problems; it wins on speed (roughly
-  90-110 tok/s at short context on this card, less deep into long agent
-  sessions) and on being the top independently scored model in its
-  size tier.
+  The model is Qwen3-Coder-30B-A3B-Instruct (unsloth UD-Q3_K_XL,
+  ~13.8GB), the same model setup as the Debian box in this repo. It is
+  a 30B MoE with only ~3B active per token, which is what makes it
+  fast: expect roughly 65-80 tok/s generation on the 7900 GRE. It fits
+  entirely in the 16GB of VRAM (13.8GB weights + ~1.5GB q8_0 KV cache
+  at 32K context + buffers), so the card is fully busy while it runs:
+  close games and hardware-accelerated browsers before long sessions.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\setup-local-agent.ps1
@@ -51,8 +49,8 @@
 param(
     [string]$InstallRoot = "$env:LOCALAPPDATA\local-agent",
     # Any llama.cpp -hf repo:quant works here.
-    [string]$ModelRepo   = "IFM/K2-Horizon-7B-GGUF:Q5_K_M",
-    [string]$ModelAlias  = "k2-horizon-7b",
+    [string]$ModelRepo   = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q3_K_XL",
+    [string]$ModelAlias  = "qwen3-coder-30b",
     [int]$Port           = 8080,
     [switch]$SkipComputerUse
 )
@@ -86,7 +84,7 @@ Note "GPU(s): $($gpus -join ', ')"
 $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($InstallRoot).Substring(0,1))
 $freeGb = [math]::Round($drive.Free / 1GB, 1)
 Note "Free space on install drive: $freeGb GB"
-if ($freeGb -lt 30) { Warn "Under 30GB free. The coder model alone is ~6GB, UI-TARS adds ~5GB. Free space or pass -InstallRoot on a bigger drive." }
+if ($freeGb -lt 30) { Warn "Under 30GB free. The coder model alone is ~14GB, UI-TARS adds ~5GB. Free space or pass -InstallRoot on a bigger drive." }
 
 # ---------------------------------------------------------------- winget apps
 Step 'Git and Node.js (winget)'
@@ -188,9 +186,9 @@ Refresh-Path
 # ------------------------------------------------- model prefetch + smoke test
 Step 'Model prefetch and server smoke test'
 # Optional speed flags, probed against this build's --help (same approach
-# as start-coding.ps1): ngram speculative decoding (the K2 0.9B draft
-# model is unusable, its tokenizer metadata fails llama.cpp's vocab
-# check against the 7B). Reasoning preservation stays on by default.
+# as start-coding.ps1): ngram speculative decoding, no draft model (the
+# same route the Debian setup takes). Reasoning preservation stays on
+# by default.
 $extraArgs = @()
 try {
     $ErrorActionPreference = 'Continue'
@@ -200,11 +198,6 @@ $ErrorActionPreference = 'Stop'
 if ($helpText -match 'ngram-mod') {
     $extraArgs += @('--spec-type', 'ngram-mod')
     Note 'Speculative decoding available (ngram mode).'
-} elseif ($helpText -match 'hf-repo-draft') {
-    $extraArgs += @('--spec-type', 'draft-simple',
-                    '--hf-repo-draft', 'IFM/K2-Horizon-0.9B-GGUF:Q4_K_M',
-                    '--spec-draft-n-max', '6', '--spec-draft-ngl', '99')
-    Note 'Speculative decoding available: draft model will be fetched with the main model.'
 }
 # (Reasoning preservation intentionally left on, see start-coding.ps1.)
 
@@ -212,15 +205,15 @@ $serverArgs = @(
     '-hf', $ModelRepo,
     '--alias', $ModelAlias,
     '--host', '127.0.0.1', '--port', "$Port",
-    '-c', '65536', '--jinja',
+    '-c', '32768', '--jinja',
     '-ngl', '99',
     '-fa', 'on',
     '-ub', '1024',
     '--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0', '--no-mmproj', '--parallel', '1',
-    '--repeat-penalty', '1.08'
+    '--repeat-penalty', '1.05'
 ) + $extraArgs
 $serverLog = Join-Path $LogDir 'llama-server-first-run.log'
-Note "Starting llama-server to download the model (this is the big one, ~7GB)..."
+Note "Starting llama-server to download the model (this is the big one, ~14GB)..."
 Note "Live download progress: $serverLog"
 $proc = Start-Process -FilePath $ServerExe -ArgumentList $serverArgs -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $serverLog -RedirectStandardError "$serverLog.err"
@@ -404,8 +397,8 @@ $config = @'
   "$schema": "https://opencode.ai/config.json",
   "autoupdate": false,
 __SHELL_LINE__
-  "model": "llama.cpp/k2-horizon-7b",
-  "small_model": "llama.cpp/k2-horizon-7b",
+  "model": "llama.cpp/qwen3-coder-30b",
+  "small_model": "llama.cpp/qwen3-coder-30b",
   "enabled_providers": ["llama.cpp", "opencode"],
   "provider": {
     "llama.cpp": {
@@ -413,10 +406,10 @@ __SHELL_LINE__
       "name": "llama.cpp (local)",
       "options": { "baseURL": "http://127.0.0.1:8080/v1" },
       "models": {
-        "k2-horizon-7b": {
-          "name": "K2 Horizon 7B (local)",
-          "limit": { "context": 65536, "output": 8192 },
-          "options": { "temperature": 1.0, "topP": 0.95 }
+        "qwen3-coder-30b": {
+          "name": "Qwen3-Coder 30B-A3B (local)",
+          "limit": { "context": 32768, "output": 8192 },
+          "options": { "temperature": 0.7, "topP": 0.8, "topK": 20 }
         }
       }
     }

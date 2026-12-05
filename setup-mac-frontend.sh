@@ -108,8 +108,8 @@ cat > "$CONFIG_PATH" <<JSON
 {
   "\$schema": "https://opencode.ai/config.json",
   "autoupdate": false,
-  "model": "llama.cpp/k2-horizon-7b",
-  "small_model": "llama.cpp/k2-horizon-7b",
+  "model": "llama.cpp/qwen3-coder-30b",
+  "small_model": "llama.cpp/qwen3-coder-30b",
   "enabled_providers": ["llama.cpp", "opencode"],
   "provider": {
     "llama.cpp": {
@@ -120,10 +120,10 @@ cat > "$CONFIG_PATH" <<JSON
         "apiKey": "$API_KEY"
       },
       "models": {
-        "k2-horizon-7b": {
-          "name": "K2 Horizon 7B (on PC)",
-          "limit": { "context": 65536, "output": 8192 },
-          "options": { "temperature": 1.0, "topP": 0.95 }
+        "qwen3-coder-30b": {
+          "name": "Qwen3-Coder 30B-A3B (on PC)",
+          "limit": { "context": 32768, "output": 8192 },
+          "options": { "temperature": 0.7, "topP": 0.8, "topK": 20 }
         }
       }
     }
@@ -202,7 +202,7 @@ note "And start start-vision-pc.ps1 on the PC first (stop the coding server befo
 step "Sanity check"
 MODELS="$(curl -s -m 5 -H "Authorization: Bearer $API_KEY" "http://$PC_HOST:$CODING_PORT/v1/models" || true)"
 case "$MODELS" in
-  *k2-horizon-7b*) note "PC is serving k2-horizon-7b. You are set." ;;
+  *qwen3-coder-30b*) note "PC is serving qwen3-coder-30b. You are set." ;;
   *) warn "Could not confirm the model list from the PC (got: ${MODELS:-nothing}). OpenCode will surface any connection problem on first run." ;;
 esac
 printf '\nDone. Run:  opencode   in any project folder on this Mac.\n'

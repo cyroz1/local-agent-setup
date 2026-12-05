@@ -5,8 +5,9 @@
   The Mac runs OpenCode and points at http://<this-pc>:8080/v1 with the
   API key from api-key.txt.
 
-  The model is dense 7B at Q5_K_M (~6.6GB), fully on the GPU (-ngl 99),
-  nothing offloaded to the CPU.
+  The model is Qwen3-Coder-30B-A3B (MoE, ~3B active per token) at
+  UD-Q3_K_XL (~13.8GB), fully on the GPU (-ngl 99), nothing offloaded
+  to the CPU. Same model setup as the Debian box.
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -14,8 +15,8 @@ $ErrorActionPreference = 'Stop'
 $InstallRoot = "$env:LOCALAPPDATA\local-agent"
 $ServerExe   = Join-Path $InstallRoot 'llama.cpp\llama-server.exe'
 $KeyFile     = Join-Path $InstallRoot 'api-key.txt'
-$ModelRepo   = 'IFM/K2-Horizon-7B-GGUF:Q5_K_M'
-$ModelAlias  = 'k2-horizon-7b'
+$ModelRepo   = 'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q3_K_XL'
+$ModelAlias  = 'qwen3-coder-30b'
 $Port        = 8080
 
 if (-not (Test-Path $ServerExe)) { Write-Host 'llama-server not found. Run setup-pc-server.ps1 first.' -ForegroundColor Red; exit 1 }
@@ -44,45 +45,30 @@ try {
     $helpText = (& $ServerExe --help 2>&1 | Out-String)
 } catch { $helpText = '' }
 $ErrorActionPreference = 'Stop'
-# ngram first, draft model only as fallback: the K2 0.9B GGUF's tokenizer
-# metadata does not match the 7B's (bos/vocab check), and llama.cpp
-# refuses draft speculation for the pair (verified 2026-11-09). Ngram
-# speculation needs no second model at all.
+# N-gram speculation only (same as the Debian script): the server drafts
+# tokens from patterns already in the context and verifies them in
+# batches. No second model is downloaded or kept in VRAM.
 if ($helpText -match 'ngram-mod') {
     $extraArgs += @('--spec-type', 'ngram-mod')
     Write-Host 'Speculative decoding: on (ngram, no draft model)'
-} elseif ($helpText -match 'hf-repo-draft') {
-    $extraArgs += @('--spec-type', 'draft-simple',
-                    '--hf-repo-draft', 'IFM/K2-Horizon-0.9B-GGUF:Q4_K_M',
-                    '--spec-draft-n-max', '6', '--spec-draft-ngl', '99')
-    Write-Host 'Speculative decoding: on (K2 0.9B draft model)'
 }
 # Reasoning preservation stays ON (the llama.cpp default): earlier this
 # setup passed --no-reasoning-preserve to save context, but wiping the
 # model's thinking between turns made it re-plan and repeat the same
 # action in agent loops (seen live 2026-11-09). Context length is
 # handled by OpenCode compaction instead.
-# Force K2's JSON tool-call format server-side. Its native XML format
-# intermittently leaks through llama.cpp's parser as raw <|ifm|> text,
-# which ends the agent's turn mid-task with no tool executed (seen live
-# 2026-11-09). JSON is the format llama.cpp parses reliably. The value
-# goes through the env var, NOT the --chat-template-kwargs argument:
-# PowerShell 5.1 strips double quotes from native arguments, mangling
-# the JSON into {tool_call_format:json}, which llama.cpp rejects at
-# startup (also seen live 2026-11-09). Builds too old to know the env
-# var simply ignore it.
-$env:LLAMA_ARG_CHAT_TEMPLATE_KWARGS = '{"tool_call_format":"json"}'
-Write-Host 'Tool call format: json (avoids raw XML tool-call leaks)'
+# Tool calls use the model's built-in chat template via --jinja, same
+# as the Debian setup; this model needs no format forcing.
 
 & $ServerExe `
     -hf $ModelRepo `
     --alias $ModelAlias `
     --host 0.0.0.0 --port $Port `
-    -c 65536 --jinja `
+    -c 32768 --jinja `
     -ngl 99 `
     -fa on `
     -ub 1024 `
     --cache-type-k q8_0 --cache-type-v q8_0 --no-mmproj --parallel 1 `
-    --repeat-penalty 1.08 `
+    --repeat-penalty 1.05 `
     --api-key $ApiKey `
     @extraArgs

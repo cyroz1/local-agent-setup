@@ -243,7 +243,7 @@ app.whenReady().then(() => {
       headers,
       signal: AbortSignal.any([answerController.signal, AbortSignal.timeout(120000)]),
       body: JSON.stringify({
-        model: "k2-horizon-7b",
+        model: "qwen3-coder-30b",
         temperature: 0.2,
         max_tokens: 160,
         stream: true,

@@ -5,19 +5,21 @@
   Then, in your project folder, run:  opencode
 
   Tuning notes:
-    The model is dense 7B at Q5_K_M (~6.6GB), so -ngl 99 puts every layer
-    on the GPU with room to spare. Nothing is offloaded.
-    -c 65536      context size, KV cache at q8_0, one slot. Cache size is
-                  what decides whether everything stays in VRAM; at this
-                  model size there is room to spare even at 64K.
+    The model is Qwen3-Coder-30B-A3B (MoE, ~3B active per token) at
+    UD-Q3_K_XL (~13.8GB), fully on the GPU (-ngl 99, nothing offloaded):
+    weights 13.8GB + q8_0 KV cache ~1.5GB at 32K context + buffers is
+    the whole 16GB card, so close anything else holding VRAM (a game,
+    a browser with hardware acceleration) before long sessions. Same
+    model setup as the Debian box (start-coding-debian.sh).
+    -c 32768      context size, KV cache at q8_0, one slot. Cache size is
+                  what decides whether everything stays in VRAM.
     Speculative   n-gram speculation: the server reuses patterns from the
-    decoding      context itself to draft tokens and the 7B verifies them
-                  in batches (biggest single speed win on code, ~1.5-2x).
-                  A draft-model variant exists but the K2 0.9B GGUF's
-                  tokenizer metadata fails llama.cpp's vocab check
-                  against the 7B, so ngram is the working route. The
-                  flags are probed against this build's --help first,
-                  so an llama.cpp update can never break startup.
+    decoding      context itself to draft tokens and the model verifies
+                  them in batches (biggest single speed win on code,
+                  ~1.3-1.8x). No draft model: n-gram needs none, which
+                  is the route the Debian script takes too. The flags
+                  are probed against this build's --help first, so an
+                  llama.cpp update can never break startup.
     -ub 1024      bigger prompt micro-batch: faster prompt processing,
                   which is the AMD weak side.
     --no-mmproj   skips the vision projector (about 1GB); pointless for code.
@@ -26,14 +28,20 @@
                   template). It costs some context, but wiping the
                   scratchpad between steps made the agent re-plan the
                   same action in a loop, which costs far more.
+
+  If the load ever fails with a Vulkan out-of-memory error, drop to the
+  smaller quant by editing $ModelRepo below to UD-IQ3_XXS (12.9GB). For
+  maximum quality instead, Q4_K_M (18.6GB) plus CPU expert offload also
+  works but risks the 50 tok/s line: change $ModelRepo to Q4_K_M and add
+  '--n-cpu-moe', '48' to the server arguments at the bottom.
 #>
 
 $ErrorActionPreference = 'Stop'
 
 $InstallRoot = "$env:LOCALAPPDATA\local-agent"
 $ServerExe   = Join-Path $InstallRoot 'llama.cpp\llama-server.exe'
-$ModelRepo   = 'IFM/K2-Horizon-7B-GGUF:Q5_K_M'
-$ModelAlias  = 'k2-horizon-7b'
+$ModelRepo   = 'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q3_K_XL'
+$ModelAlias  = 'qwen3-coder-30b'
 $Port        = 8080
 
 if (-not (Test-Path $ServerExe)) {
@@ -64,44 +72,29 @@ try {
     $helpText = (& $ServerExe --help 2>&1 | Out-String)
 } catch { $helpText = '' }
 $ErrorActionPreference = 'Stop'
-# ngram first, draft model only as fallback: the K2 0.9B GGUF's tokenizer
-# metadata does not match the 7B's (bos/vocab check), and llama.cpp
-# refuses draft speculation for the pair (verified on this machine,
-# 2026-11-09). Ngram speculation needs no second model at all.
+# N-gram speculation only (same as the Debian script): the server drafts
+# tokens from patterns already in the context and verifies them in
+# batches. No second model is downloaded or kept in VRAM.
 if ($helpText -match 'ngram-mod') {
     $extraArgs += @('--spec-type', 'ngram-mod')
     Write-Host 'Speculative decoding: on (ngram, no draft model)'
-} elseif ($helpText -match 'hf-repo-draft') {
-    $extraArgs += @('--spec-type', 'draft-simple',
-                    '--hf-repo-draft', 'IFM/K2-Horizon-0.9B-GGUF:Q4_K_M',
-                    '--spec-draft-n-max', '6', '--spec-draft-ngl', '99')
-    Write-Host 'Speculative decoding: on (K2 0.9B draft model, first run downloads ~0.7GB)'
 }
 # Reasoning preservation stays ON (the llama.cpp default): earlier this
 # setup passed --no-reasoning-preserve to save context, but wiping the
 # model's thinking between turns made it re-plan and repeat the same
 # action in agent loops (seen live 2026-11-09). Context length is
 # handled by OpenCode compaction instead.
-# Force K2's JSON tool-call format server-side. Its native XML format
-# intermittently leaks through llama.cpp's parser as raw <|ifm|> text,
-# which ends the agent's turn mid-task with no tool executed (seen live
-# 2026-11-09). JSON is the format llama.cpp parses reliably. The value
-# goes through the env var, NOT the --chat-template-kwargs argument:
-# PowerShell 5.1 strips double quotes from native arguments, mangling
-# the JSON into {tool_call_format:json}, which llama.cpp rejects at
-# startup (also seen live 2026-11-09). Builds too old to know the env
-# var simply ignore it.
-$env:LLAMA_ARG_CHAT_TEMPLATE_KWARGS = '{"tool_call_format":"json"}'
-Write-Host 'Tool call format: json (avoids raw XML tool-call leaks)'
+# Tool calls use the model's built-in chat template via --jinja, same
+# as the Debian setup; this model needs no format forcing.
 
 & $ServerExe `
     -hf $ModelRepo `
     --alias $ModelAlias `
     --host 127.0.0.1 --port $Port `
-    -c 65536 --jinja `
+    -c 32768 --jinja `
     -ngl 99 `
     -fa on `
     -ub 1024 `
     --cache-type-k q8_0 --cache-type-v q8_0 --no-mmproj --parallel 1 `
-    --repeat-penalty 1.08 `
+    --repeat-penalty 1.05 `
     @extraArgs

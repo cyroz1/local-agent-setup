@@ -28,8 +28,8 @@
 [CmdletBinding()]
 param(
     [string]$InstallRoot = "$env:LOCALAPPDATA\local-agent",
-    [string]$ModelRepo   = "IFM/K2-Horizon-7B-GGUF:Q5_K_M",
-    [string]$ModelAlias  = "k2-horizon-7b"
+    [string]$ModelRepo   = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q3_K_XL",
+    [string]$ModelAlias  = "qwen3-coder-30b"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,7 +52,7 @@ Note "GPU(s): $($gpus -join ', ')"
 $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($InstallRoot).Substring(0,1))
 $freeGb = [math]::Round($drive.Free / 1GB, 1)
 Note "Free space on install drive: $freeGb GB"
-if ($freeGb -lt 30) { Warn 'Under 30GB free. The coder model is ~6GB and the vision model ~5GB.' }
+if ($freeGb -lt 30) { Warn 'Under 30GB free. The coder model is ~14GB and the vision model ~5GB.' }
 
 # ---------------------------------------------------------------- llama.cpp
 Step 'llama.cpp (Vulkan build)'
@@ -118,14 +118,15 @@ $serverArgs = @(
     '-hf', $ModelRepo,
     '--alias', $ModelAlias,
     '--host', '0.0.0.0', '--port', '8080',
-    '-c', '65536', '--jinja',
+    '-c', '32768', '--jinja',
     '-ngl', '99',
     '-fa', 'on',
     '--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0', '--no-mmproj', '--parallel', '1', '-ub', '1024',
+    '--repeat-penalty', '1.05',
     '--api-key', $ApiKey
 )
 $serverLog = Join-Path $LogDir 'pc-server-first-run.log'
-Note 'Starting llama-server to download the model (~6GB, first run only)...'
+Note 'Starting llama-server to download the model (~14GB, first run only)...'
 $proc = Start-Process -FilePath $ServerExe -ArgumentList $serverArgs -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $serverLog -RedirectStandardError "$serverLog.err"
 try {
