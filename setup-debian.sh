@@ -120,10 +120,12 @@ apt_install unzip
 apt_install pkg-config
 apt_install libcurl4-openssl-dev
 apt_install libvulkan-dev
+apt_install spirv-headers
 apt_install mesa-vulkan-drivers
 apt_install python3
 apt_install glslc optional
 apt_install glslang-tools optional
+apt_install spirv-tools optional
 apt_install vulkan-tools optional
 if command -v vulkaninfo >/dev/null 2>&1; then
   VK_GPU="$(vulkaninfo --summary 2>/dev/null | grep -i 'deviceName' | head -n 1 | sed 's/^ *//' || true)"
