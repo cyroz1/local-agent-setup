@@ -8,7 +8,7 @@
 #      ~/.local/share/local-agent/llama.cpp (Debian ships no llama.cpp
 #      package; the Vulkan build is the reliable path on AMD consumer
 #      cards, same call as the Windows setup in this repo).
-#   4. Installs OpenCode from the standalone GitHub release zip.
+#   4. Installs OpenCode from the standalone GitHub release archive.
 #   5. Prefetches the coding model and smoke-tests it, printing the
 #      measured generation speed from the server's own timings.
 #   6. Writes ~/.config/opencode/opencode.json pointing at the local
@@ -150,15 +150,28 @@ note "llama.cpp: $("$SERVER_EXE" --version 2>&1 | head -n 1)"
 
 step "OpenCode"
 if ! command -v opencode >/dev/null 2>&1; then
-  note "Installing OpenCode from the standalone GitHub release zip."
+  note "Installing OpenCode from the standalone GitHub release archive."
   note "(Not npm: npm blocks opencode's postinstall, which fetches the real binary.)"
   OC_JSON="$(curl -s -m 20 -H 'User-Agent: local-agent-setup' https://api.github.com/repos/anomalyco/opencode/releases/latest || true)"
-  OC_URL="$(printf '%s' "$OC_JSON" | grep -oE 'https://[^"]+/opencode-linux-x64\.zip' | head -n 1 || true)"
-  [ -n "$OC_URL" ] || die "Could not find opencode-linux-x64.zip on the latest OpenCode release."
+  # v2.4.5+ ships the Linux CLI build as opencode-linux-x64.tar.gz (the
+  # plain glibc build; not -baseline, not -musl). Older releases used a
+  # .zip of the same name, so fall back to that.
+  OC_URL="$(printf '%s' "$OC_JSON" | grep -oE 'https://[^"]+/opencode-linux-x64\.tar\.gz' | head -n 1 || true)"
+  OC_KIND="tar.gz"
+  if [ -z "$OC_URL" ]; then
+    OC_URL="$(printf '%s' "$OC_JSON" | grep -oE 'https://[^"]+/opencode-linux-x64\.zip' | head -n 1 || true)"
+    OC_KIND="zip"
+  fi
+  [ -n "$OC_URL" ] || die "Could not find an opencode linux-x64 build on the latest OpenCode release."
   mkdir -p "$HOME/.local/bin"
   OC_TMP="$(mktemp -d)"
-  curl -fL -o "$OC_TMP/opencode.zip" "$OC_URL" || die "OpenCode download failed."
-  unzip -o -q "$OC_TMP/opencode.zip" -d "$OC_TMP/extract" || die "OpenCode unzip failed."
+  curl -fL -o "$OC_TMP/opencode.pkg" "$OC_URL" || die "OpenCode download failed."
+  mkdir -p "$OC_TMP/extract"
+  if [ "$OC_KIND" = "tar.gz" ]; then
+    tar -xzf "$OC_TMP/opencode.pkg" -C "$OC_TMP/extract" || die "OpenCode extract failed."
+  else
+    unzip -o -q "$OC_TMP/opencode.pkg" -d "$OC_TMP/extract" || die "OpenCode unzip failed."
+  fi
   OC_BIN="$(find "$OC_TMP/extract" -name opencode -type f | head -n 1)"
   [ -n "$OC_BIN" ] || die "opencode binary not found inside the release zip."
   install -m 755 "$OC_BIN" "$HOME/.local/bin/opencode"
